@@ -3024,6 +3024,70 @@ async function rollbackPurchasedNumberAfterBillingFailure({
   };
 }
 
+/*
+ * What the tenant will be charged for a number, shown in the confirm dialog
+ * before they buy. Same inputs as the purchase charge: the country + type
+ * rental rate (generic card as fallback) through the active Twilio
+ * phone-number customer rate card.
+ */
+router.get(
+  "/numbers/price",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const country = String(req.query.country || "US").trim().toUpperCase();
+    const numberType = businessVerification.normalizeNumberType(
+      req.query.type || req.query.numberType || "local",
+    );
+    const db = getSupabase();
+    let costUsd = null;
+    const specific = await numberRentalUnitCost({ country, numberType }).catch(() => null);
+    if (specific) costUsd = specific.unitCostUsd;
+    if (costUsd == null) {
+      const { data } = await db
+        .from("billing_rate_cards")
+        .select("unit_cost_usd")
+        .eq("provider", "twilio")
+        .eq("service", "phone_number")
+        .eq("event_type", "number_purchase")
+        .is("effective_to", null)
+        .order("effective_from", { ascending: false })
+        .limit(1);
+      if (data?.[0]?.unit_cost_usd != null) costUsd = Number(data[0].unit_cost_usd);
+    }
+    if (costUsd == null) {
+      return res.json({ available: false });
+    }
+    const { data: cards } = await db
+      .from("billing_customer_rate_cards")
+      .select("billing_mode,customer_unit_price_usd,markup_percent,target_margin_percent,minimum_charge_usd,event_type,plan_key")
+      .eq("provider", "twilio")
+      .eq("service", "phone_number")
+      .eq("active", true)
+      .is("effective_to", null)
+      .order("effective_from", { ascending: false });
+    const card =
+      (cards || []).find((c) => c.event_type === "number_purchase") ||
+      (cards || []).find((c) => c.event_type === "*") ||
+      null;
+    let priceUsd = costUsd;
+    if (card?.billing_mode === "unit_price" && card.customer_unit_price_usd != null) {
+      priceUsd = Number(card.customer_unit_price_usd);
+    } else if (card?.billing_mode === "markup" && card.markup_percent != null) {
+      priceUsd = costUsd * (1 + Number(card.markup_percent) / 100);
+    } else if (card?.target_margin_percent != null && Number(card.target_margin_percent) < 100) {
+      priceUsd = costUsd / (1 - Number(card.target_margin_percent) / 100);
+    }
+    priceUsd = Math.max(priceUsd, Number(card?.minimum_charge_usd || 0));
+    res.json({
+      available: true,
+      country,
+      numberType,
+      priceUsd: Math.round(priceUsd * 100) / 100,
+      period: "first month",
+    });
+  }),
+);
+
 router.post(
   "/numbers/purchase",
   requireAuth,
