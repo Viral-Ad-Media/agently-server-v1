@@ -70,6 +70,7 @@ const {
   logStorageUsage,
   logOpenAIUsage,
   insertUsageEvent,
+  numberRentalUnitCost,
 } = require("../../lib/usage-ledger");
 const { mapTwilioError } = require("../../lib/twilio-errors");
 const { checkOpenAIRealtimeProvider } = require("../../lib/ai-provider-health");
@@ -3382,7 +3383,25 @@ router.post(
       });
       let billingEvent = null;
       try {
+        let numberCost = null;
+        try {
+          numberCost = await numberRentalUnitCost({
+            country,
+            numberType: purchaseNumberType,
+          });
+        } catch (costErr) {
+          console.warn(
+            "[twilio-number-purchase] country number rate unavailable:",
+            costErr?.message || String(costErr),
+          );
+        }
         billingEvent = await insertUsageEvent({
+          ...(numberCost
+            ? {
+                unitCostUsd: numberCost.unitCostUsd,
+                estimatedCostUsd: numberCost.unitCostUsd,
+              }
+            : {}),
           organizationId,
           userId: req.user?.id || null,
           provider: "twilio",
@@ -3398,7 +3417,14 @@ router.post(
             phone_sid: saved.phone_sid,
             account_sid: account.account_sid,
             country,
+            number_type: purchaseNumberType,
             purchase_origin: "in_app_purchase",
+            ...(numberCost
+              ? {
+                  rate_card: numberCost.rateCard,
+                  cost_source: "billing_rate_cards_country_number_type",
+                }
+              : {}),
           },
         });
       } catch (billingErr) {
